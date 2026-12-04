@@ -103,9 +103,12 @@ scalenet_block_explorers = {
                    {'tx': 'tx', 'addr': 'address', 'block': 'block-height'}),
 }
 
-DEFAULT_EXPLORER_CHIPNET = 'Loping.net'
+DEFAULT_EXPLORER_CHIPNET = 'PQ Explorer'
 
 chipnet_block_explorers = {
+    'PQ Explorer': ('https://pq-explorer.pat.mn',
+                    Address.FMT_CASHADDR,
+                    {'tx': 'tx', 'addr': 'address', 'block': 'block'}),
     'Loping.net': ('https://cbch.loping.net',
                    Address.FMT_CASHADDR,
                    {'tx': 'tx', 'addr': 'address', 'block': 'block-height'}),

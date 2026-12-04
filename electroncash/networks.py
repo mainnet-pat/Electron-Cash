@@ -170,7 +170,7 @@ class ChipNet(TestNet4):
     PAYTACA_HOST = "bcmr-chipnet.paytaca.com"
     HEADERS_URL = "http://bitcoincash.com/files/chipnet_headers"  # Unused
     DEFAULT_SERVERS = _read_json_dict('servers_chipnet.json')  # DO NOT MODIFY IN CLIENT CODE
-    DEFAULT_PORTS = {'t': '64001', 's': '64002'}
+    DEFAULT_PORTS = {'t': '50001', 's': '50002'}
     VERIFICATION_BLOCK_MERKLE_ROOT = "59a2a6a10b2fa406a8b22a16b934307159319454098fdddeae7148c801326c6c"
     VERIFICATION_BLOCK_HEIGHT = 302144
     # "Upgrade2027" on ChipNet activates early: Nov. 15, 2026 12:00 UTC
