@@ -28,7 +28,7 @@ import struct
 from collections import namedtuple
 from typing import Union
 
-from . import cashaddr, networks
+from . import cashaddr, networks, sigschemes
 from .bitcoin import EC_KEY, is_minikey, minikey_to_private_key, SCRIPT_TYPES, OpCodes, push_script_bytes, ripemd160
 from .util import cachedproperty, inv_dict
 
@@ -184,11 +184,13 @@ class PublicKey(namedtuple("PublicKeyTuple", "pubkey")):
         if not isinstance(pubkey, (bytes, bytearray)):
             raise TypeError('pubkey must be of bytes type, not {}'
                             .format(type(pubkey)))
-        if len(pubkey) == 33 and pubkey[0] in (2, 3):
-            return  # Compressed
-        if len(pubkey) == 65 and pubkey[0] == 4:
-            return  # Uncompressed
+        if sigschemes.is_valid_pubkey(pubkey):
+            return
         raise AddressError('invalid pubkey {}'.format(pubkey))
+
+    def is_compound(self):
+        """Returns True if this is a CHIP-2026-06 compound (hybrid) public key."""
+        return sigschemes.parse_compound_pubkey(self.pubkey) is not None
 
     @cachedproperty
     def address(self):

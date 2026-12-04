@@ -28,6 +28,7 @@
 #   - ImportedAddressWallet: imported address, no keystore
 #   - ImportedPrivkeyWallet: imported private keys, keystore
 #   - Standard_Wallet: one keystore, P2PKH
+#   - Hybrid_Wallet: one hybrid keystore (two signature schemes), P2PKH
 #   - Multisig_Wallet: several keystores, P2SH
 #   - MultiXPubWallet: several keystores, P2PKH
 
@@ -56,9 +57,14 @@ from . import util
 from .address import Address, Script, ScriptOutput, PublicKey, OpCodes, UnknownAddress
 from .bitcoin import *
 from .version import *
-from .keystore import load_keystore, Hardware_KeyStore, Imported_KeyStore, BIP32_KeyStore, xpubkey_to_address, BadXPubKey
+from .keystore import (
+    load_keystore, Hardware_KeyStore, Imported_KeyStore, BIP32_KeyStore,
+    Hybrid_KeyStore, SchemeDerivationNeedsPassword, WatchingOnlyDerivationError,
+    xpubkey_to_address, BadXPubKey,
+)
 from . import networks
 from . import keystore
+from . import sigschemes
 from .storage import multisig_type, WalletStorage
 
 from . import transaction
@@ -107,7 +113,7 @@ def relayfee(network):
     return min(f, MAX_RELAY_FEE)
 
 
-def dust_threshold(network, *, script_byte_len=25, output_byte_len=None):
+def dust_threshold(network, *, script_byte_len=25, output_byte_len=None, input_byte_len=148):
     """To calculate the dust threshold for BCH and cashtoken UTXOs alike, various variables can be used.
     This implementation is using a default of 25 bytes for the output script (P2PKH).
     Alternatviely, the size of the serialized output can be used (34 bytes for P2PKH).
@@ -122,7 +128,7 @@ def dust_threshold(network, *, script_byte_len=25, output_byte_len=None):
         else:
             length_byte_len = 3
         output_byte_len = value_byte_len + length_byte_len + script_byte_len
-    return (148 + output_byte_len) * 3
+    return (input_byte_len + output_byte_len) * 3
 
 
 def calc_dust(script_or_address: Union[bytes, bytearray, Address, ScriptOutput, PublicKey],
@@ -3418,9 +3424,9 @@ class Abstract_Wallet(PrintError, SPVDelegate):
         raise RuntimeError("'get_keystores' is not implemented in this class: " + str(type(self)))
 
     def set_wallet_advice(self, keystore, tx):
-        # setup "wallet advice" so Xpub wallets know how to sign 'fd' type tx inputs
+        # setup "wallet advice" so Xpub and Hybrid wallets know how to sign 'fd' type tx inputs
         # by giving them the sequence number ahead of time
-        if isinstance(keystore, BIP32_KeyStore):
+        if isinstance(keystore, (BIP32_KeyStore, Hybrid_KeyStore)):
             for txin in tx.inputs():
                 for x_pubkey in txin['x_pubkeys']:
                     try:
@@ -3897,7 +3903,7 @@ class Abstract_Wallet(PrintError, SPVDelegate):
         with self.lock:
             self.transactions.clear(); self.unverified_tx.clear(); self.verified_tx.clear()
             self.clear_history()
-            if isinstance(self, (Standard_Wallet, MultiXPubWallet)):
+            if isinstance(self, (Standard_Wallet, Hybrid_Wallet, MultiXPubWallet)):
                 # reset the address list to default too, just in case. New synchronizer will pick up the addresses again.
                 self.receiving_addresses, self.change_addresses = self.receiving_addresses[:self.gap_limit], self.change_addresses[:self.gap_limit_for_change]
                 do_addr_save = True
@@ -4649,6 +4655,190 @@ class Standard_Wallet(Simple_Deterministic_Wallet):
         return Address.from_pubkey(pubkey)
 
 
+class Hybrid_Wallet(Simple_Deterministic_Wallet):
+    """Generic deterministic two-key hybrid wallet implementing CHIP-2026-06.
+
+    Holds a `Hybrid_KeyStore` combining two distinct registered signature schemes
+    (e.g. `secp256k1 + slhdsa128s`) with AND verification semantics, spending from
+    standard P2PKH outputs committing to `HASH160(compound_pubkey)`.
+    """
+
+    wallet_type = 'hybrid'
+    txin_type = 'p2pkh'
+
+    def load_keystore(self):
+        self.keystore = load_keystore(self.storage, 'keystore')
+        if not isinstance(self.keystore, Hybrid_KeyStore):
+            raise TypeError(f"Hybrid_Wallet requires a Hybrid_KeyStore, got {type(self.keystore).__name__}")
+        self.txin_type = 'p2pkh'
+
+    @property
+    def schemes(self) -> Tuple[sigschemes.SignatureScheme, sigschemes.SignatureScheme]:
+        return self.keystore.schemes
+
+    @property
+    def scheme_names(self) -> Tuple[str, str]:
+        return (self.keystore.scheme_a.name, self.keystore.scheme_b.name)
+
+    def pubkeys_to_address(self, pubkey):
+        return Address.from_pubkey(pubkey)
+
+    def estimated_input_size(self, *, sign_schnorr: Optional[bool] = None) -> int:
+        if sign_schnorr is None:
+            sign_schnorr = self.is_schnorr_enabled()
+        return sigschemes.estimate_p2pkh_input_size_for_schemes(
+            self.keystore.scheme_a, self.keystore.scheme_b, sign_schnorr=sign_schnorr
+        )
+
+    def dust_threshold(self):
+        return dust_threshold(self.network, input_byte_len=self.estimated_input_size())
+
+    def is_schnorr_possible(self, reason: list = None) -> bool:
+        has_secp = any(s.name == 'secp256k1' for s in self.schemes)
+        ok = bool(has_secp and not self.is_hardware())
+        if not ok and isinstance(reason, list):
+            reason.insert(0, _('Schnorr signatures are disabled for this wallet type.'))
+        return ok
+
+    def add_input_sig_info(self, txin, address):
+        derivation = self.get_address_index(address)
+        x_pubkey = self.keystore.get_xpubkey(*derivation)
+        txin['x_pubkeys'] = [x_pubkey]
+        txin['pubkeys'] = [x_pubkey]
+        txin['signatures'] = [None]
+        txin['num_sig'] = 1
+
+    def export_private_key(self, address, password):
+        if self.is_watching_only():
+            return ''
+        index = self.get_address_index(address)
+        return self.keystore.export_private_key(index, password)
+
+    def sign_data(self, address, message, password, *, sign_schnorr: Optional[bool] = None,
+                  deterministic: bool = False) -> bytes:
+        """Sign arbitrary message bytes using CHIP-2026-06 OP_CHECKDATASIG
+        semantics (SHA-256(message), compound signature with no hashtype byte)."""
+        if sign_schnorr is None:
+            sign_schnorr = self.is_schnorr_enabled()
+        index = self.get_address_index(address)
+        return self.keystore.sign_data(
+            index, message, password, sign_schnorr=sign_schnorr, deterministic=deterministic
+        )
+
+    def get_master_public_keys(self):
+        return [mpk for _, mpk in self.keystore.get_component_master_public_keys()]
+
+    def get_seeds(self, password):
+        return self.keystore.get_seeds(password)
+
+    def _find_index_by_component_pubkey(self, pubkey_hex: str) -> Optional[Tuple[bool, int]]:
+        """Locate `(for_change, n)` if `pubkey_hex` matches any derived secp256k1
+        component public key in this hybrid wallet."""
+        if not isinstance(pubkey_hex, str) or not pubkey_hex:
+            return None
+        target = pubkey_hex.strip().lower()
+        secp_ks = next((ks for ks in self.keystore.keystores if ks.scheme_name == 'secp256k1'), None)
+        if secp_ks is None:
+            return None
+        for for_change, addrs in ((False, self.get_receiving_addresses()), (True, self.get_change_addresses())):
+            for n in range(len(addrs)):
+                if secp_ks.derive_pubkey(for_change, n).lower() == target:
+                    return (for_change, n)
+        return None
+
+    def decrypt_message(self, pubkey, message, password):
+        pubkey = pubkey.strip() if isinstance(pubkey, str) else pubkey
+        try:
+            addr = self.pubkeys_to_address(pubkey)
+            index = self.get_address_index(addr)
+        except Exception:
+            index = self._find_index_by_component_pubkey(pubkey)
+            if index is None:
+                raise
+        return self.keystore.decrypt_message(index, message, password)
+
+    def save_addresses(self):
+        super().save_addresses()
+        # Persist cached component public keys (e.g. SLH-DSA) alongside addresses.
+        self.save_keystore()
+
+    def create_new_address(self, for_change=False, save=True, *, password=None):
+        for_change = bool(for_change)
+        with self.lock:
+            addr_list = self.change_addresses if for_change else self.receiving_addresses
+            n = len(addr_list)
+            x = self.keystore.derive_pubkey(for_change, n, password=password)
+            address = self.pubkeys_to_address(x)
+            addr_list.append(address)
+            if save:
+                self.save_addresses()
+            self.add_address(address, for_change=for_change)
+            return address
+
+    def synchronize_sequence(self, for_change, *, password=None):
+        limit = self.gap_limit_for_change if for_change else self.gap_limit
+        while True:
+            addresses = self.get_change_addresses() if for_change else self.get_receiving_addresses()
+            need_more = (len(addresses) < limit) or (not all(not self.address_is_old(a) for a in addresses[-limit:]))
+            if not need_more:
+                break
+            try:
+                self.create_new_address(for_change, save=False, password=password)
+            except (SchemeDerivationNeedsPassword, WatchingOnlyDerivationError) as e:
+                self.print_error(f"Cannot auto-extend hybrid {'change' if for_change else 'receiving'} addresses: {e}")
+                break
+
+    def synchronize(self, *, password=None):
+        with self.lock:
+            self.synchronize_sequence(False, password=password)
+            self.synchronize_sequence(True, password=password)
+            self.save_addresses()
+
+    def prederive_pubkeys(self, password, *, receiving: Optional[int] = None,
+                          change: Optional[int] = None) -> None:
+        """Pre-derive and cache component public keys on an encrypted hybrid wallet."""
+        with self.lock:
+            recv_target = receiving if receiving is not None else max(len(self.receiving_addresses), self.gap_limit)
+            chg_target = change if change is not None else max(len(self.change_addresses), self.gap_limit_for_change)
+            self.keystore.prederive_pubkeys(password=password, receiving=recv_target, change=chg_target)
+            self.save_keystore()
+
+    def to_watching_only(self, storage: WalletStorage) -> 'Hybrid_Wallet':
+        """Create a watching-only Hybrid_Wallet backed by `storage`, preserving all
+        currently derived addresses and cached public keys."""
+        wo_ks = self.keystore.to_watching_only()
+        storage.put('wallet_type', self.wallet_type)
+        storage.put('keystore', wo_ks.dump())
+        storage.put('gap_limit', self.gap_limit)
+        wo_wallet = Hybrid_Wallet(storage)
+        with self.lock:
+            wo_wallet.receiving_addresses = list(self.receiving_addresses)
+            wo_wallet.change_addresses = list(self.change_addresses)
+        wo_wallet.save_addresses()
+        return wo_wallet
+
+    @classmethod
+    def from_keystores(cls, storage: WalletStorage, ks_a, ks_b, *,
+                       password=None, encrypt_file: bool = False,
+                       gap_limit: Optional[int] = None,
+                       enforce_initial_policy: bool = True) -> 'Hybrid_Wallet':
+        """Build and synchronize a Hybrid_Wallet from any two independent
+        deterministic component keystores."""
+        hk = keystore.hybrid_from_keystores(
+            ks_a, ks_b, enforce_initial_policy=enforce_initial_policy
+        )
+        storage.put('wallet_type', cls.wallet_type)
+        storage.put('keystore', hk.dump())
+        if gap_limit is not None:
+            storage.put('gap_limit', gap_limit)
+        w = cls(storage)
+        w.synchronize()
+        if password is not None or encrypt_file:
+            w.update_password(old_pw=None, new_pw=password, encrypt=encrypt_file)
+        w.storage.write()
+        return w
+
+
 class Multisig_Wallet(Deterministic_Wallet):
     """ generic m of n """
     gap_limit = 20
@@ -4983,7 +5173,7 @@ class MultiXPubWallet(Deterministic_Wallet):
         return Address.from_pubkey(pubkey)
 
 
-wallet_types = ['standard', 'multisig', 'imported', 'rpa', 'multi_xpub']
+wallet_types = ['standard', 'hybrid', 'multisig', 'imported', 'rpa', 'multi_xpub']
 
 
 def register_wallet_type(category):
@@ -4992,6 +5182,7 @@ def register_wallet_type(category):
 
 wallet_constructors = {
     'standard': Standard_Wallet,
+    'hybrid': Hybrid_Wallet,
     'old': Standard_Wallet,
     'xpub': Standard_Wallet,
     'imported_privkey': ImportedPrivkeyWallet,
@@ -5038,9 +5229,103 @@ class Wallet:
         raise UnknownWalletType("Unknown wallet type: " + str(wallet_type))
 
 
+def create_new_hybrid_wallet(*, path, config, schemes=sigschemes.DEFAULT_HYBRID_SCHEMES,
+                             passphrase=None, password=None, encrypt_file=True,
+                             seed_type=None, derivation=None, gap_limit=None,
+                             enforce_initial_policy=True) -> dict:
+    """Create a new two-key hybrid wallet derived from a single root seed."""
+    storage = WalletStorage(path, in_memory_only=path is None)
+    if path is not None and storage.file_exists():
+        raise Exception("Remove the existing wallet first!")
+
+    if isinstance(schemes, str):
+        schemes = sigschemes.parse_schemes_arg(schemes)
+    else:
+        a, b = sigschemes.resolve_scheme_pair(
+            schemes[0], schemes[1], enforce_initial_policy=enforce_initial_policy
+        )
+        schemes = (a.name, b.name)
+
+    from .mnemonic import Mnemonic_Electrum, Mnemonic
+    if seed_type == 'electrum':
+        seed = Mnemonic_Electrum('en').make_seed()
+    else:
+        seed_type = 'bip39'
+        seed = Mnemonic('en').make_seed()
+
+    k = keystore.hybrid_from_seed(
+        seed, passphrase or '', schemes=schemes, seed_type=seed_type,
+        derivation=derivation, enforce_initial_policy=enforce_initial_policy,
+    )
+    storage.put('keystore', k.dump())
+    storage.put('wallet_type', 'hybrid')
+    storage.put('seed_type', seed_type)
+    if gap_limit is not None:
+        storage.put('gap_limit', gap_limit)
+    wallet = Wallet(storage)
+    # Synchronize while plaintext so initial PQ pubkeys are derived and cached before encryption.
+    wallet.synchronize()
+    wallet.update_password(old_pw=None, new_pw=password, encrypt=encrypt_file)
+    msg = "Please keep your seed in a safe place; if you lose it, you will not be able to restore your wallet."
+
+    wallet.storage.write()
+    return {'seed': seed, 'wallet': wallet, 'msg': msg, 'schemes': schemes}
+
+
+def restore_hybrid_wallet_from_text(text, *, path, config,
+                                    schemes=sigschemes.DEFAULT_HYBRID_SCHEMES,
+                                    passphrase=None, password=None,
+                                    encrypt_file=True, derivation=None,
+                                    gap_limit=None,
+                                    enforce_initial_policy=True) -> dict:
+    """Restore a two-key hybrid wallet from a seed phrase."""
+    storage = WalletStorage(path, in_memory_only=path is None)
+    if path is not None and storage.file_exists():
+        raise Exception("Remove the existing wallet first!")
+
+    if isinstance(schemes, str):
+        schemes = sigschemes.parse_schemes_arg(schemes)
+    else:
+        a, b = sigschemes.resolve_scheme_pair(
+            schemes[0], schemes[1], enforce_initial_policy=enforce_initial_policy
+        )
+        schemes = (a.name, b.name)
+
+    text = text.strip()
+    if not keystore.is_seed(text):
+        raise Exception("Hybrid restore requires a valid seed phrase")
+    k = keystore.hybrid_from_seed(
+        text, passphrase or '', schemes=schemes, derivation=derivation,
+        enforce_initial_policy=enforce_initial_policy,
+    )
+    storage.put('keystore', k.dump())
+    storage.put('wallet_type', 'hybrid')
+    if k.seed_type:
+        storage.put('seed_type', k.seed_type)
+    if gap_limit is not None:
+        storage.put('gap_limit', gap_limit)
+    wallet = Wallet(storage)
+    wallet.synchronize()
+    wallet.update_password(old_pw=None, new_pw=password, encrypt=encrypt_file)
+    msg = ("This wallet was restored offline. It may contain more addresses than displayed. "
+           "Start a daemon and use load_wallet to sync its history.")
+
+    wallet.storage.write()
+    return {'wallet': wallet, 'msg': msg, 'schemes': schemes}
+
+
 def create_new_wallet(*, path, config, passphrase=None, password=None,
-                      encrypt_file=True, seed_type=None, gap_limit=None) -> dict:
+                      encrypt_file=True, seed_type=None, gap_limit=None,
+                      wallet_type=None, schemes=None) -> dict:
     """Create a new wallet"""
+    if wallet_type == 'hybrid' or schemes is not None:
+        return create_new_hybrid_wallet(
+            path=path, config=config,
+            schemes=schemes or sigschemes.DEFAULT_HYBRID_SCHEMES,
+            passphrase=passphrase, password=password,
+            encrypt_file=encrypt_file, seed_type=seed_type,
+            gap_limit=gap_limit,
+        )
     storage = WalletStorage(path, in_memory_only=path is None)
     if path is not None and storage.file_exists():
         raise Exception("Remove the existing wallet first!")
@@ -5067,10 +5352,17 @@ def create_new_wallet(*, path, config, passphrase=None, password=None,
 
 def restore_wallet_from_text(text, *, path, config,
                              passphrase=None, password=None, encrypt_file=True,
-                             gap_limit=None) -> dict:
+                             gap_limit=None, wallet_type=None, schemes=None) -> dict:
     """Restore a wallet from text. Text can be a seed phrase, a master
     public key, a master private key, a list of bitcoin addresses
     or bitcoin private keys."""
+    if wallet_type == 'hybrid' or schemes is not None:
+        return restore_hybrid_wallet_from_text(
+            text, path=path, config=config,
+            schemes=schemes or sigschemes.DEFAULT_HYBRID_SCHEMES,
+            passphrase=passphrase, password=password,
+            encrypt_file=encrypt_file, gap_limit=gap_limit,
+        )
     storage = WalletStorage(path, in_memory_only=path is None)
     if path is not None and storage.file_exists():
         raise Exception("Remove the existing wallet first!")

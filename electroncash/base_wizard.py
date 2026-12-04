@@ -33,9 +33,10 @@ from . import keystore
 from . import mnemonic
 from . import networks
 from . import rpa
+from . import sigschemes
 from . import util
-from .wallet import (ImportedAddressWallet, ImportedPrivkeyWallet,RpaWallet,
-                     Standard_Wallet, Multisig_Wallet, MultiXPubWallet, wallet_types)
+from .wallet import (ImportedAddressWallet, ImportedPrivkeyWallet, RpaWallet,
+                     Standard_Wallet, Hybrid_Wallet, Multisig_Wallet, MultiXPubWallet, wallet_types)
 from .i18n import _
 
 
@@ -51,6 +52,10 @@ class BaseWizard(util.PrintError):
         self.keystores = []
         self.is_kivy = config.get('gui') == 'kivy'
         self.seed_type = None
+        self.hybrid_schemes = sigschemes.DEFAULT_HYBRID_SCHEMES
+        self._hybrid_two_seeds = False
+        self._hybrid_leg_keystores = []
+        self._hybrid_init_password = None
         # RPA-specific - The timestamp when the seed was first generated. Is None on "restore seed", and for RPA
         # wallets, requires user to input a time. On "create new seed": has the timestamp of the exact moment the seed
         # was generated, minus 1 day. Only used by RPA wallets to determine what height to begin syncing from.
@@ -92,6 +97,7 @@ class BaseWizard(util.PrintError):
         # Comment out rpa for now until the server bugs have been fixed.
         wallet_kinds = [
             ('standard',  _("Standard wallet")),
+            ('hybrid',    _("Hybrid wallet (Two-Key / Post-Quantum)")),
             ('multisig',  _("Multi-signature wallet")),
             ('imported',  _("Import Bitcoin Cash addresses or private keys")),
             ('rpa', _("Reusable payment address (Beta)")),
@@ -103,6 +109,8 @@ class BaseWizard(util.PrintError):
         self.wallet_type = choice
         if choice == 'standard':
             action = 'choose_keystore'
+        elif choice == 'hybrid':
+            action = 'choose_hybrid_schemes'
         elif choice == 'multisig':
             action = 'choose_multisig'
         elif choice == 'imported':
@@ -110,6 +118,30 @@ class BaseWizard(util.PrintError):
         elif choice == 'rpa':
             action = 'choose_keystore'
         self.run(action)
+
+    def choose_hybrid_schemes(self):
+        self._hybrid_two_seeds = False
+        self._hybrid_leg_keystores = []
+        pairs = sigschemes.list_hybrid_pairs()
+        choices = [
+            (f"{a.name}+{b.name}", f"{a.display_name} + {b.display_name}")
+            for a, b in pairs
+        ]
+        title = _('Hybrid Signature Schemes')
+        message = '\n'.join([
+            _('Choose the pair of signature schemes for your hybrid wallet.'),
+            _('Every spend will require valid signatures from both keys (AND semantics).'),
+        ])
+        self.choice_dialog(title=title, message=message, choices=choices, run_next=self.on_hybrid_schemes)
+
+    def on_hybrid_schemes(self, *args):
+        if len(args) == 1:
+            self.hybrid_schemes = sigschemes.parse_schemes_arg(args[0])
+        elif len(args) == 2:
+            self.hybrid_schemes = sigschemes.parse_schemes_arg(args)
+        else:
+            raise ValueError(f"Unexpected hybrid schemes selection: {args!r}")
+        self.run('choose_keystore')
 
     def choose_multisig(self):
         def on_multisig(m, n):
@@ -120,10 +152,34 @@ class BaseWizard(util.PrintError):
         self.multisig_dialog(run_next=on_multisig)
 
     def choose_keystore(self):
-        assert self.wallet_type in ['standard', 'multisig', 'rpa']
+        assert self.wallet_type in ['standard', 'hybrid', 'multisig', 'rpa']
         i = len(self.keystores)
         title = _('Add cosigner') + ' (%d of %d)'%(i+1, self.n) if self.wallet_type=='multisig' else _('Keystore')
-        if self.wallet_type == 'rpa':
+        if self.wallet_type == 'hybrid':
+            if self._hybrid_two_seeds:
+                leg_idx = len(self._hybrid_leg_keystores)
+                scheme = sigschemes.get_scheme(self.hybrid_schemes[leg_idx])
+                title = _('Hybrid Keystore') + f' ({leg_idx + 1}/2: {scheme.display_name})'
+                message = _('Provide the seed for {} (leg {} of 2):').format(scheme.display_name, leg_idx + 1)
+                choices = [
+                    ('create_standard_seed', _('Create a new seed')),
+                    ('restore_from_seed', _('I already have a seed')),
+                ]
+            else:
+                scheme_a = sigschemes.get_scheme(self.hybrid_schemes[0])
+                scheme_b = sigschemes.get_scheme(self.hybrid_schemes[1])
+                title = _('Hybrid Keystore') + f' ({scheme_a.display_name} + {scheme_b.display_name})'
+                message = _(
+                    'Do you want to use two separate seeds (recommended), '
+                    'derive both hybrid keys from a single new seed, '
+                    'or restore from an existing single seed?'
+                )
+                choices = [
+                    ('start_hybrid_two_seeds', _('Use two separate seeds (recommended)')),
+                    ('create_standard_seed', _('Create a new single seed')),
+                    ('restore_from_seed', _('I already have a single seed')),
+                ]
+        elif self.wallet_type == 'rpa':
             message = (_('<B>WARNING:</B> RPA is an experimental wallet type.  Use it only with small amounts until you'
                          ' are confident that it works reliably. <p>')
                        + _('Do you want to create a new seed, or to restore a wallet using an existing seed?'))
@@ -372,16 +428,52 @@ class BaseWizard(util.PrintError):
         f = lambda x: self.run('on_bip44', seed, passphrase, str(x))
         self.derivation_dialog(f, keystore.bip44_derivation_145(0), seed)
 
+    def start_hybrid_two_seeds(self):
+        self._hybrid_two_seeds = True
+        self._hybrid_leg_keystores = []
+        self.run('choose_keystore')
+
     def create_keystore(self, seed, passphrase):
+        if self.wallet_type == 'hybrid':
+            self._handle_hybrid_seed(seed, passphrase)
+            return
         # auto-detect, prefers old, electrum, bip39 in that order. Since we
         # never create ambiguous seeds, this is fine.
         k = keystore.from_seed(seed, passphrase)
         self.on_keystore(k)
 
     def on_bip44(self, seed, passphrase, derivation):
+        if self.wallet_type == 'hybrid':
+            self._handle_hybrid_seed(seed, passphrase, derivation=derivation, seed_type='bip39')
+            return
         # BIP39
         k = keystore.from_seed(seed, passphrase, derivation=derivation, seed_type='bip39')
         self.on_keystore(k)
+
+    def _handle_hybrid_seed(self, seed, passphrase, *, derivation=None, seed_type=''):
+        if not self._hybrid_two_seeds:
+            k = keystore.hybrid_from_seed(
+                seed, passphrase, schemes=self.hybrid_schemes,
+                seed_type=seed_type, derivation=derivation,
+            )
+            self.on_keystore(k)
+            return
+        leg_idx = len(self._hybrid_leg_keystores)
+        scheme_name = self.hybrid_schemes[leg_idx]
+        if scheme_name == 'secp256k1':
+            leg_ks = keystore.from_seed(seed, passphrase, seed_type=seed_type, derivation=derivation)
+        else:
+            leg_ks = keystore.scheme_from_seed(
+                scheme_name, seed, passphrase, seed_type=seed_type, derivation=derivation
+            )
+        self._hybrid_leg_keystores.append(leg_ks)
+        if len(self._hybrid_leg_keystores) < 2:
+            self.run('choose_keystore')
+        else:
+            k = keystore.hybrid_from_keystores(
+                self._hybrid_leg_keystores[0], self._hybrid_leg_keystores[1]
+            )
+            self.on_keystore(k)
 
     def on_keystore(self, k, *, multi_xpub=None):
         has_xpub = isinstance(k, keystore.Xpub)
@@ -408,6 +500,9 @@ class BaseWizard(util.PrintError):
                                        maximum_time=int(time.time()))
             else:
                 self.run('create_wallet')
+        elif self.wallet_type == 'hybrid':
+            self.keystores.append(k)
+            self.run('create_wallet')
         elif self.wallet_type == 'standard':
             if multi_xpub:
                 # Multi-xpub case
@@ -473,6 +568,14 @@ class BaseWizard(util.PrintError):
             if self.seed_ts is not None:
                 self.storage.put('seed_ts', self.seed_ts)
             self.wallet = RpaWallet.from_text(self.storage, "", password)
+        elif self.wallet_type == 'hybrid':
+            self.storage.put('wallet_type', 'hybrid')
+            if self.seed_type:
+                self.storage.put('seed_type', self.seed_type)
+            self.storage.put('keystore', self.keystores[0].dump())
+            self.wallet = Hybrid_Wallet(self.storage)
+            self._hybrid_init_password = password
+            self.run('create_addresses')
         elif self.wallet_type == 'standard':
             if len(self.keystores) > 1 and not self.seed_type:
                 # Multi-xpub case
@@ -556,8 +659,14 @@ class BaseWizard(util.PrintError):
 
     def create_addresses(self):
         def task():
-            self.wallet.synchronize()
-            self.wallet.storage.write()
+            try:
+                if isinstance(self.wallet, Hybrid_Wallet):
+                    self.wallet.synchronize(password=self._hybrid_init_password)
+                else:
+                    self.wallet.synchronize()
+                self.wallet.storage.write()
+            finally:
+                self._hybrid_init_password = None
             self.terminate()
         msg = _("Electron Cash is generating your addresses, please wait.")
         self.waiting_dialog(task, msg)

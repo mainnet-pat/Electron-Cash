@@ -59,7 +59,7 @@ from electroncash import Transaction
 from electroncash import util, bitcoin, commands, cashacct, token, address
 from electroncash import paymentrequest
 from electroncash.transaction import OPReturn
-from electroncash.wallet import Multisig_Wallet, sweep_preparations, MultiXPubWallet, PrivateKeyMissing, TokensBurnedError
+from electroncash.wallet import Hybrid_Wallet, Multisig_Wallet, sweep_preparations, MultiXPubWallet, PrivateKeyMissing, TokensBurnedError
 from electroncash.contacts import Contact
 from electroncash import rpa
 try:
@@ -72,7 +72,7 @@ from electroncash.qrreaders import get_supported_qr_reader_types
 from .amountedit import AmountEdit, BTCAmountEdit, MyLineEdit, BTCSatsByteEdit
 from .qrcodewidget import QRCodeWidget, QRDialog
 from .qrtextedit import ShowQRTextEdit, ScanQRTextEdit
-from .seed_dialog import SeedDialog
+from .seed_dialog import SeedDialog, HybridSeedDialog
 from .transaction_dialog import show_transaction
 from .fee_slider import FeeSlider
 from .popup_widget import ShowPopupLabel, KillPopupLabel
@@ -3624,6 +3624,18 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, PrintError):
         if not self.wallet.has_seed():
             self.show_message(_('This wallet has no seed'))
             return
+        if isinstance(self.wallet, Hybrid_Wallet):
+            try:
+                seeds = self.wallet.get_seeds(password)
+            except BaseException as e:
+                self.show_error(str(e))
+                return
+            if not seeds:
+                self.show_message(_('This wallet has no seed'))
+                return
+            d = HybridSeedDialog(self.top_level_window(), seeds)
+            d.exec_()
+            return
         if self.wallet.wallet_type == 'rpa':
             keystore = self.wallet.get_keystore_rpa_aux()
         else:
@@ -3659,7 +3671,11 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, PrintError):
                 traceback.print_exc(file=sys.stderr)
             self.show_message(str(e))
             return
-        xtype = bitcoin.deserialize_privkey(pk)[0]
+        is_hybrid = isinstance(self.wallet, Hybrid_Wallet)
+        if is_hybrid:
+            xtype = f"{self.wallet.txin_type} (hybrid: {' + '.join(self.wallet.scheme_names)})"
+        else:
+            xtype = bitcoin.deserialize_privkey(pk)[0]
         d = WindowModalDialog(self.top_level_window(), _("Private key"))
         d.setMinimumSize(600, 150)
         vbox = QVBoxLayout()
@@ -3711,7 +3727,8 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, PrintError):
                     self.show_error(str(e))
             encrypt_but.clicked.connect(on_encrypt)
             keys_e.addWidget(encrypt_but, 0)
-        setup_encrypt_button()
+        if not is_hybrid:
+            setup_encrypt_button()
         # /BIP38 Encrypt Button
         vbox.addWidget(keys_e)
         vbox.addWidget(QLabel(_("Redeem Script") + ':'))
@@ -3815,15 +3832,15 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, PrintError):
         if self.wallet.is_watching_only():
             self.show_message(_('This is a watching-only wallet.'))
             return
-        cyphertext = encrypted_e.toPlainText()
-        task = partial(self.wallet.decrypt_message, pubkey_e.text(), cyphertext, password)
+        cyphertext = encrypted_e.toPlainText().strip()
+        task = partial(self.wallet.decrypt_message, pubkey_e.text().strip(), cyphertext, password)
         self.wallet.thread.add(task, on_success=lambda text: message_e.setText(text.decode('utf-8')))
 
     def do_encrypt(self, message_e, pubkey_e, encrypted_e):
         message = message_e.toPlainText()
         message = message.encode('utf-8')
         try:
-            encrypted = bitcoin.encrypt_message(message, pubkey_e.text())
+            encrypted = bitcoin.encrypt_message(message, pubkey_e.text().strip())
             encrypted_e.setText(encrypted.decode('ascii'))
         except BaseException as e:
             if util.is_verbose:
@@ -3835,6 +3852,13 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, PrintError):
         d.setMinimumSize(610, 490)
 
         layout = QGridLayout(d)
+
+        if isinstance(self.wallet, Hybrid_Wallet):
+            note = WWLabel(_(
+                "Note: Message encryption (ECIES) uses the secp256k1 key component only "
+                "(post-quantum schemes like SLH-DSA are signature-only)."
+            ))
+            layout.addWidget(note, 0, 0, 1, 2)
 
         message_e = QTextEdit()
         message_e.setAcceptRichText(False)

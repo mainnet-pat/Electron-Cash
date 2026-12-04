@@ -31,7 +31,7 @@ from PyQt5.QtWidgets import QDialog, QGridLayout, QVBoxLayout, QLabel, QPushButt
 from electroncash import keystore
 from electroncash.i18n import _
 from electroncash.util import InvalidPassword
-from electroncash.wallet import Multisig_Wallet, MultiXPubWallet
+from electroncash.wallet import Hybrid_Wallet, Multisig_Wallet, MultiXPubWallet
 from electroncash_gui.qt.qrtextedit import ShowQRTextEdit
 from electroncash_gui.qt.seed_dialog import KeysLayout
 from electroncash_gui.qt.util import Buttons, CloseButton, WindowModalDialog, ColorScheme, ChoicesLayout, CancelButton
@@ -57,6 +57,10 @@ def show_wallet_information(main_window):
     grid.addWidget(QLabel(wallet_type), 1, 1)
     grid.addWidget(QLabel(_("Script type") + ':'), 2, 0)
     grid.addWidget(QLabel(wallet.txin_type), 2, 1)
+    if isinstance(wallet, Hybrid_Wallet):
+        scheme_desc = ' + '.join(s.display_name for s in wallet.schemes)
+        grid.addWidget(QLabel(_("Hybrid schemes") + ':'), 3, 0)
+        grid.addWidget(QLabel(scheme_desc), 3, 1)
     vbox.addLayout(grid)
     bottom_buttons = Buttons(CloseButton(dialog))
     if wallet.is_deterministic():
@@ -80,7 +84,8 @@ def show_wallet_information(main_window):
             if mpk_del_button:
                 mpk_del_button.setText(_("Delete") + " " + name)
             if show_privkey_button:
-                ks = wallet.get_keystores()[index]
+                keystores = wallet.get_keystores()
+                ks = keystores[index] if index < len(keystores) else None
                 if not show_privkey_button.isChecked():
                     show_privkey_button.setEnabled(isinstance(ks, keystore.Xprv) and ks.has_master_private_key())
         # only show the combobox in case multiple accounts are available
@@ -89,6 +94,8 @@ def show_wallet_information(main_window):
             def label(key):
                 if isinstance(wallet, Multisig_Wallet):
                     return _("cosigner") + ' ' + str(key +1)
+                elif isinstance(wallet, Hybrid_Wallet):
+                    return f"{wallet.schemes[key].display_name} ({key + 1})"
                 elif isinstance(wallet, MultiXPubWallet):
                     return _("Key") + f" {key + 1}"
                 return ''

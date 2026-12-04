@@ -36,7 +36,9 @@ from decimal import Decimal as PyDecimal  # Qt 5.12 also exports Decimal
 from functools import wraps
 
 from . import bitcoin
+from . import keystore
 from . import rpa
+from . import sigschemes
 from . import token
 from . import token_meta
 from . import util
@@ -250,7 +252,8 @@ class Commands:
 
 
     @command('')
-    def create(self, passphrase=None, password=None, encrypt_file=True, seed_type=None, wallet_path=None):
+    def create(self, passphrase=None, password=None, encrypt_file=True, seed_type=None,
+               wallet_path=None, wallet_type=None, schemes=None):
         """Create a new wallet.
         If you want to be prompted for an argument, type '?' or ':' (concealed)
         """
@@ -259,15 +262,21 @@ class Commands:
                               password=password,
                               encrypt_file=encrypt_file,
                               seed_type=seed_type,
+                              wallet_type=wallet_type,
+                              schemes=schemes,
                               config=self.config)
-        return {
+        res = {
             'seed': d['seed'],
             'path': d['wallet'].storage.path,
             'msg': d['msg'],
         }
+        if 'schemes' in d:
+            res['schemes'] = list(d['schemes'])
+        return res
 
     @command('')
-    def restore(self, text, passphrase=None, password=None, encrypt_file=True, wallet_path=None):
+    def restore(self, text, passphrase=None, password=None, encrypt_file=True,
+                wallet_path=None, wallet_type=None, schemes=None):
         """Restore a wallet from text. Text can be a seed phrase, a master
         public key, a master private key, a list of bitcoin cash addresses
         or bitcoin cash private keys.
@@ -278,11 +287,16 @@ class Commands:
                                      passphrase=passphrase,
                                      password=password,
                                      encrypt_file=encrypt_file,
+                                     wallet_type=wallet_type,
+                                     schemes=schemes,
                                      config=self.config)
-        return {
+        res = {
             'path': d['wallet'].storage.path,
             'msg': d['msg'],
         }
+        if 'schemes' in d:
+            res['schemes'] = list(d['schemes'])
+        return res
 
     @command('wp')
     def password(self, password=None, new_password=None):
@@ -457,9 +471,13 @@ class Commands:
         """
         tx = Transaction(tx, sign_schnorr=schnorr or (self.wallet and self.wallet.is_schnorr_enabled()))
         if privkey:
-            txin_type, privkey2, compressed = bitcoin.deserialize_privkey(privkey)
-            pubkey = bitcoin.public_key_from_private_key(privkey2, compressed)
-            tx.sign({pubkey:(privkey2, compressed)})
+            if isinstance(privkey, str) and privkey.strip().startswith('{'):
+                signer = keystore.deserialize_hybrid_privkey(privkey)
+                tx.sign({signer.pubkey_hex: signer})
+            else:
+                txin_type, privkey2, compressed = bitcoin.deserialize_privkey(privkey)
+                pubkey = bitcoin.public_key_from_private_key(privkey2, compressed)
+                tx.sign({pubkey:(privkey2, compressed)})
         else:
             self.wallet.sign_transaction(tx, password)
         return tx.as_dict()
@@ -1086,6 +1104,7 @@ command_options = {
     'privkey':     (None, "Private key"),
     'receiving':   (None, "Show only receiving addresses"),
     'schnorr':     (None, "Use Schnorr signatures instead of ECDSA"),
+    'schemes':     (None, "Hybrid signature schemes pair, e.g. 'secp256k1+slhdsa128s' (implies hybrid wallet)"),
     'seed_type':   (None, "The type of seed to create, currently: 'electrum' and 'bip39' is supported. Default 'bip39'."),
     'show_addresses': (None, "Show input and output addresses"),
     'show_fiat':   (None, "Show fiat value of transactions"),
@@ -1096,6 +1115,7 @@ command_options = {
     'unused':      (None, "Show only unused addresses"),
     'use_net':     (None, "Go out to network for accurate fiat value and/or fee calculations and/or token meta-data for history. If not specified only the wallet's cache is used which may lead to inaccurate/missing fees and/or FX rates and/or token meta-data."),
     'wallet_path': (None, "Wallet path(create/restore commands)"),
+    'wallet_type': (None, "Wallet type for create/restore commands: 'standard' (default) or 'hybrid'."),
     'year':        (None, "Show history for a given year"),
 }
 

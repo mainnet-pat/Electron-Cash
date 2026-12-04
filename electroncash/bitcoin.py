@@ -761,6 +761,19 @@ def verify_message(address, sig, message, *, net=None):
         address = Address.from_string(address, net=net)
 
     h = Hash(msg_magic(message))
+    if len(sig) > 65 and sig[0] == 0x00:
+        from . import sigschemes
+        try:
+            pubkey, pos = sigschemes.read_framed_component(sig, 1)
+            sig_body = sig[pos:]
+            if not sig_body or not sigschemes.is_valid_pubkey(pubkey):
+                return False
+            addr = Address.from_pubkey(pubkey)
+            if address != addr:
+                return False
+            return sigschemes.verify_signature(pubkey, sig_body, h)
+        except Exception:
+            return False
     public_key, compressed = pubkey_from_signature(sig, h)
     # check public key using the right address
     pubkey = point_to_ser(public_key.pubkey.point, compressed)
@@ -775,7 +788,31 @@ def verify_message(address, sig, message, *, net=None):
         return False
     return True
 
+def _extract_secp256k1_pubkey_for_ecies(pubkey: bytes) -> bytes:
+    """Return a 33- or 65-byte secp256k1 public key for ECIES encryption.
+    Accepts either a raw secp256k1 pubkey or a CHIP-2026-06 compound pubkey
+    containing a secp256k1 component."""
+    if not isinstance(pubkey, (bytes, bytearray)) or not pubkey:
+        raise Exception('invalid pubkey')
+    b = bytes(pubkey)
+    if (len(b) == 33 and b[0] in (0x02, 0x03)) or (len(b) == 65 and b[0] == 0x04):
+        return b
+    from . import sigschemes
+    compound = sigschemes.parse_compound_pubkey(b, enforce_initial_policy=False)
+    if compound is not None:
+        if compound.scheme_a.name == 'secp256k1':
+            return compound.pubkey_a
+        if compound.scheme_b.name == 'secp256k1':
+            return compound.pubkey_b
+        raise Exception('ECIES message encryption requires a secp256k1 public key')
+    if sigschemes.parse_atomic_pubkey(b) is not None:
+        raise Exception('ECIES message encryption requires a secp256k1 public key')
+    raise Exception('invalid pubkey')
+
+
 def encrypt_message(message, pubkey):
+    if isinstance(pubkey, str):
+        pubkey = pubkey.strip()
     return EC_KEY.encrypt_message(message, bfh(pubkey))
 
 
@@ -927,6 +964,7 @@ class EC_KEY(object):
     def encrypt_message(self, message, pubkey):
         assert_bytes(message)
 
+        pubkey = _extract_secp256k1_pubkey_for_ecies(pubkey)
         pk = ser_to_point(pubkey)
         if not ecdsa.ecdsa.point_is_valid(generator_secp256k1, pk.x(), pk.y()):
             raise Exception('invalid pubkey')

@@ -38,6 +38,7 @@ from .address import (PublicKey, Address, Script, ScriptOutput, hash160,
                       P2PKH_prefix, P2PKH_suffix, P2SH_prefix, P2SH_suffix, P2SH32_prefix, P2SH32_suffix)
 from .serialize import BCDataStream, SerializationError
 from . import schnorr
+from . import sigschemes
 from . import token
 from . import util
 import warnings
@@ -187,6 +188,15 @@ def get_address_from_output_script(_bytes):
     if scriptlen == 67 and _bytes[0] == 65 and _bytes[1] == 4 and _bytes[66] == opcodes.OP_CHECKSIG:
         # Pay-to-pubkey (uncompressed)
         return TYPE_PUBKEY, PublicKey.from_pubkey(_bytes[1:66])
+
+    if scriptlen > 35 and _bytes[-1] == opcodes.OP_CHECKSIG:
+        # Pay-to-pubkey (CHIP-2026-06 compound / hybrid key)
+        try:
+            pk_bytes, end_off = sigschemes.read_framed_component(_bytes, 0)
+            if end_off == scriptlen - 1 and sigschemes.parse_compound_pubkey(pk_bytes) is not None:
+                return TYPE_PUBKEY, PublicKey.from_pubkey(pk_bytes)
+        except Exception:
+            pass
 
     # note: we don't recognize bare multisigs.
 
@@ -429,14 +439,26 @@ class Transaction:
 
     def is_schnorr_signed(self, input_idx):
         """ Return True IFF any of the signatures for a particular input
-        are Schnorr signatures (Schnorr signatures are always 64 bytes + 1) """
+        are Schnorr signatures (atomic 64+1 bytes, or compound with a 64-byte
+        Schnorr secp256k1 leg) """
         if (isinstance(self._inputs, (list, tuple))
                 and input_idx < len(self._inputs)
                 and self._inputs[input_idx]):
-            # Schnorr sigs are always 64 bytes. However the sig has a hash byte
-            # at the end, so that's 65. Plus we are hex encoded, so 65*2=130
-            return any(isinstance(sig, (str, bytes)) and len(sig) == 130
-                       for sig in self._inputs[input_idx].get('signatures', []))
+            txin = self._inputs[input_idx]
+            sigs = txin.get('signatures', [])
+            pubkeys = txin.get('pubkeys') or txin.get('x_pubkeys') or []
+            for idx, sig in enumerate(sigs):
+                if not isinstance(sig, (str, bytes)):
+                    continue
+                # Schnorr sigs are always 64 bytes + 1 hash byte = 65 -> 130 hex chars
+                if len(sig) == 130:
+                    return True
+                if isinstance(sig, str) and len(sig) > 130 and idx < len(pubkeys):
+                    try:
+                        if sigschemes.is_schnorr_compound_sig(bfh(pubkeys[idx]), bfh(sig)):
+                            return True
+                    except Exception:
+                        pass
         return False
 
     def deserialize(self):
@@ -496,15 +518,21 @@ class Transaction:
     @classmethod
     def estimate_pubkey_size_from_x_pubkey(cls, x_pubkey):
         try:
-            if x_pubkey[0:2] in ['02', '03']:  # compressed pubkey
+            prefix = x_pubkey[0:2]
+            if prefix == 'ff':  # bip32 extended pubkey
                 return 0x21
-            elif x_pubkey[0:2] == '04':  # uncompressed pubkey
+            elif prefix == 'fe':  # old electrum extended pubkey
                 return 0x41
-            elif x_pubkey[0:2] == 'ff':  # bip32 extended pubkey
+            elif prefix == 'fd':  # script placeholder
                 return 0x21
-            elif x_pubkey[0:2] == 'fe':  # old electrum extended pubkey
+            raw = bfh(x_pubkey)
+            if sigschemes.is_valid_pubkey(raw):
+                return len(raw)
+            if prefix in ('02', '03'):  # compressed pubkey
+                return 0x21
+            elif prefix == '04':  # uncompressed pubkey
                 return 0x41
-        except Exception as e:
+        except Exception:
             pass
         return 0x21  # just guess it is compressed
 
@@ -520,6 +548,21 @@ class Transaction:
             return 0x21  # just guess it is compressed
 
     @classmethod
+    def estimate_sig_size_for_txin(cls, txin, sign_schnorr=False):
+        pubkeys = txin.get('pubkeys') or []
+        x_pubkeys = txin.get('x_pubkeys') or []
+        candidate = pubkeys[0] if pubkeys else (x_pubkeys[0] if x_pubkeys else None)
+        if candidate and isinstance(candidate, str) and candidate[0:2] not in ('ff', 'fe', 'fd'):
+            try:
+                raw = bfh(candidate)
+                if sigschemes.parse_compound_pubkey(raw, enforce_initial_policy=False) is not None:
+                    return sigschemes.estimate_tx_sig_size_for_pubkey(raw, sign_schnorr=sign_schnorr)
+            except Exception:
+                pass
+        # we assume that secp256k1 signature will be 0x48 bytes long if ECDSA, 0x41 if Schnorr
+        return 0x41 if sign_schnorr else 0x48
+
+    @classmethod
     def get_siglist(cls, txin, estimate_size=False, sign_schnorr=False):
         # if we have enough signatures, we use the actual pubkeys
         # otherwise, use extended pubkeys (with bip32 derivation)
@@ -527,11 +570,7 @@ class Transaction:
         if estimate_size:
             pubkey_size = cls.estimate_pubkey_size_for_txin(txin)
             pk_list = ["00" * pubkey_size] * len(txin.get('x_pubkeys', [None]))
-            # we assume that signature will be 0x48 bytes long if ECDSA, 0x41 if Schnorr
-            if sign_schnorr:
-                siglen = 0x41
-            else:
-                siglen = 0x48
+            siglen = cls.estimate_sig_size_for_txin(txin, sign_schnorr=sign_schnorr)
             sig_list = [ "00" * siglen ] * num_sig
         else:
             pubkeys, x_pubkeys = cls.get_sorted_pubkeys(txin)
@@ -926,6 +965,8 @@ class Transaction:
         if (any(not arg or not isinstance(arg, bytes) for arg in (pubkey, sig, msghash))
                 or len(msghash) != 32):
             raise ValueError('bad arguments to verify_signature')
+        if sigschemes.parse_compound_pubkey(pubkey) is not None:
+            return sigschemes.verify_signature(pubkey, sig, msghash, reason=reason)
         if len(sig) == 64:
             # Schnorr signatures are always exactly 64 bytes
             return schnorr.verify(pubkey, sig, msghash)
@@ -984,10 +1025,29 @@ class Transaction:
                 else:
                     continue
                 print_error(f"adding signature for input#{i} sig#{j}; {kname}: {_pubkey} schnorr: {self._sign_schnorr}")
-                sec, compressed = keypairs.get(_pubkey)
-                self._sign_txin(i, j, sec, compressed, use_cache=use_cache, ndata=ndata)
+                kp = keypairs.get(_pubkey)
+                if hasattr(kp, 'sign_digest'):
+                    self._sign_txin_signer(i, j, kp, use_cache=use_cache, ndata=ndata)
+                else:
+                    sec, compressed = kp
+                    self._sign_txin(i, j, sec, compressed, use_cache=use_cache, ndata=ndata)
         print_error("is_complete", self.is_complete())
         self.raw = self.serialize()
+
+    def _sign_txin_signer(self, i, j, signer, *, use_cache=False, ndata=None):
+        """Sign input `i`, slot `j` using a generic signer (e.g. HybridSigningKey)."""
+        pubkey = signer.pubkey_hex
+        nHashType = 0x00000041  # hardcoded, perhaps should be taken from unsigned input dict
+        pre_hash = Hash(self.serialize_preimage_bytes(i, nHashType, use_cache=use_cache))
+        sig = signer.sign_digest(pre_hash, sign_schnorr=self._sign_schnorr, ndata=ndata)
+        reason = []
+        if not self.verify_signature(bfh(pubkey), sig, pre_hash, reason=reason):
+            print_error(f"Signature verification failed for input#{i} sig#{j}, reason: {str(reason)}")
+            return None
+        txin = self._inputs[i]
+        txin['signatures'][j] = bh2u(sig + bytes((nHashType & 0xff,)))
+        txin['pubkeys'][j] = pubkey  # needed for fd keys
+        return txin
 
     def _sign_txin(self, i, j, sec, compressed, *, use_cache=False, ndata=None):
         """Note: precondition is self._inputs is valid (ie: tx is already deserialized)"""

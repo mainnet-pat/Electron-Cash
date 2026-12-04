@@ -206,11 +206,87 @@ class KeysLayout(QVBoxLayout):
 
 class SeedDialog(WindowModalDialog):
 
-    def __init__(self, parent, seed, passphrase, derivation=None, seed_type=None):
+    def __init__(self, parent, seed, passphrase, derivation=None, seed_type=None, *, title=None):
         WindowModalDialog.__init__(self, parent, ('Electron Cash - ' + _('Seed')))
         self.setMinimumWidth(400)
         vbox = QVBoxLayout(self)
-        title =  _("Your wallet generation seed is:")
+        title = title or _("Your wallet generation seed is:")
         slayout = SeedLayout(title=title, seed=seed, msg=True, passphrase=passphrase, editable=False, derivation=derivation, seed_type=seed_type)
         vbox.addLayout(slayout)
+        vbox.addLayout(Buttons(CloseButton(self)))
+
+
+class HybridSeedDialog(WindowModalDialog):
+    """Displays all seed(s) for a hybrid wallet (either one shared seed or
+    separate per-scheme seeds) so the user can inspect and back up both keys."""
+
+    def __init__(self, parent, seeds):
+        WindowModalDialog.__init__(self, parent, ('Electron Cash - ' + _('Hybrid Wallet Seeds')))
+        self.setMinimumWidth(520)
+        vbox = QVBoxLayout(self)
+
+        has_der = False
+        has_ext = False
+        for idx, entry in enumerate(seeds):
+            derivation = entry.get('derivation')
+            seed_type = entry.get('seed_type')
+            if derivation == 'm/' and seed_type in ('electrum', 'standard'):
+                derivation = None
+            passphrase = entry.get('passphrase') or ''
+            has_der = has_der or bool(derivation)
+            has_ext = has_ext or bool(passphrase)
+
+            if entry.get('is_shared'):
+                box_title = _("Shared Hybrid Seed ({})").format(entry.get('label', entry.get('scheme', '')))
+            else:
+                box_title = _("Key {} Seed: {}").format(idx + 1, entry.get('label', entry.get('scheme', '')))
+
+            gb = QGroupBox(box_title)
+            slayout = SeedLayout(
+                seed=entry['seed'],
+                icon=(idx == 0),
+                msg=False,
+                passphrase=passphrase,
+                editable=False,
+                derivation=derivation,
+                seed_type=seed_type,
+            )
+            gb.setLayout(slayout)
+            vbox.addWidget(gb)
+
+        extra = ''
+        if has_der and has_ext:
+            extra = ' ' + _('Additionally, save the seed extension(s) and derivation path(s) as well.')
+        elif has_der:
+            extra = ' ' + _('Additionally, save the derivation path(s) as well.')
+        elif has_ext:
+            extra = ' ' + _('Additionally, save the seed extension(s) as well.')
+
+        if len(seeds) > 1:
+            recovery_msg = _(
+                "Please save ALL %d seeds on paper (order is important). "
+                "Both keys are required to recover and spend from this hybrid wallet."
+            ) % len(seeds)
+        elif seeds[0].get('is_shared'):
+            recovery_msg = _(
+                "Please save these %d words on paper (order is important). "
+                "This seed recovers both keys of your hybrid wallet."
+            ) % len(seeds[0]['seed'].split())
+        else:
+            recovery_msg = _(
+                "Please save these %d words on paper (order is important). "
+                "This seed recovers only the %s key of your hybrid wallet; "
+                "the other key must be backed up separately."
+            ) % (len(seeds[0]['seed'].split()), seeds[0].get('label', seeds[0].get('scheme', '')))
+
+        warning_html = ''.join([
+            "<p>", recovery_msg, extra, "</p>",
+            "<b>" + _("WARNING") + ":</b>",
+            "<ul>",
+            "<li>" + _("Never disclose your seed(s).") + "</li>",
+            "<li>" + _("Never type them on a website.") + "</li>",
+            "<li>" + _("Do not store them electronically.") + "</li>",
+            "</ul>",
+        ])
+        vbox.addWidget(WWLabel(warning_html))
         vbox.addLayout(Buttons(CloseButton(self)))

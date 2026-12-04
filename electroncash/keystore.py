@@ -24,10 +24,13 @@
 # CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import copy
 import inspect
-from typing import Optional
+import json
+from typing import Dict, List, Optional, Tuple, Union
 from . import bitcoin
 from .bitcoin import *
+from . import sigschemes
 
 from .address import Address, PublicKey, UnknownAddress
 from . import networks
@@ -37,6 +40,8 @@ from .util import PrintError, InvalidPassword, hfu
 
 
 class KeyStore(PrintError):
+
+    scheme_name = 'secp256k1'
 
     def __init__(self):
         PrintError.__init__(self)
@@ -115,6 +120,19 @@ class Software_KeyStore(KeyStore):
         ec = regenerate_key(privkey)
         decrypted = ec.decrypt_message(message)
         return decrypted
+
+    def sign_digest(self, sequence, digest32, password, *, sign_schnorr=False,
+                    ndata=None, deterministic=False):
+        """Sign a raw 32-byte digest under this keystore's signature scheme and
+        return `(sig_body_bytes, onchain_pubkey_bytes)`."""
+        scheme = sigschemes.get_scheme(self.scheme_name)
+        privkey, compressed = self.get_private_key(sequence, password)
+        pubkey = scheme.pubkey_from_privkey(privkey, compressed=compressed)
+        sig = scheme.sign_digest(
+            privkey, pubkey, digest32,
+            sign_schnorr=sign_schnorr, ndata=ndata, deterministic=deterministic,
+        )
+        return sig, pubkey
 
     def sign_transaction(self, tx, password, *, use_cache=False, ndata=None, grind=None):
         if self.is_watching_only():
@@ -688,6 +706,646 @@ class Hardware_KeyStore(KeyStore, Xpub):
         return True
 
 
+class SchemeDerivationNeedsPassword(InvalidPassword):
+    """Raised when deriving an uncached public key for a scheme without public
+    key derivation (e.g. SLH-DSA) while the master seed is password-encrypted."""
+
+
+class WatchingOnlyDerivationError(RuntimeError):
+    """Raised when attempting to derive an uncached public key on a watching-only
+    keystore whose scheme does not support public key derivation."""
+
+
+class HybridSigningKey:
+    """Generic composite signing key for a two-scheme compound (hybrid) public key.
+
+    Consumed by `Transaction._sign_txin` so transaction signing remains completely
+    scheme-agnostic for any registered pair of signature schemes.
+    """
+
+    def __init__(self, scheme_a: sigschemes.SignatureScheme, priv_a: bytes, compressed_a: bool, pub_a: bytes,
+                 scheme_b: sigschemes.SignatureScheme, priv_b: bytes, compressed_b: bool, pub_b: bytes,
+                 compound_pubkey: bytes, *, deterministic: bool = False):
+        self.scheme_a = scheme_a
+        self.priv_a = priv_a
+        self.compressed_a = compressed_a
+        self.pub_a = pub_a
+        self.scheme_b = scheme_b
+        self.priv_b = priv_b
+        self.compressed_b = compressed_b
+        self.pub_b = pub_b
+        self.compound_pubkey = bytes(compound_pubkey)
+        self.deterministic = deterministic
+
+    @property
+    def pubkey_hex(self) -> str:
+        return self.compound_pubkey.hex()
+
+    def sign_digest(self, digest32: bytes, *, sign_schnorr: bool = False,
+                    ndata=None, deterministic: Optional[bool] = None) -> bytes:
+        """Sign `digest32` with both legs and return the compound signature body
+        (without trailing sighash-type byte)."""
+        det = self.deterministic if deterministic is None else deterministic
+        sig_a = self.scheme_a.sign_digest(
+            self.priv_a, self.pub_a, digest32,
+            sign_schnorr=sign_schnorr, ndata=ndata, deterministic=det,
+        )
+        sig_b = self.scheme_b.sign_digest(
+            self.priv_b, self.pub_b, digest32,
+            sign_schnorr=sign_schnorr, ndata=ndata, deterministic=det,
+        )
+        return sigschemes.make_compound_sig_body(self.scheme_a, sig_a, self.scheme_b, sig_b)
+
+
+def _component_to_watching_only(ks: KeyStore) -> KeyStore:
+    """Convert any supported component keystore into its watching-only counterpart."""
+    if hasattr(ks, 'to_watching_only'):
+        return ks.to_watching_only()
+    if isinstance(ks, BIP32_KeyStore):
+        wo = from_xpub(ks.xpub)
+        wo.derivation = ks.derivation
+        return wo
+    if isinstance(ks, Old_KeyStore):
+        return from_old_mpk(ks.mpk)
+    raise TypeError(f"Cannot create watching-only keystore from {type(ks).__name__}")
+
+
+def _seed_to_root_bytes(seed: str, passphrase: str, seed_type: str) -> bytes:
+    if seed_type in ('standard', 'electrum'):
+        return Mnemonic_Electrum.mnemonic_to_seed(seed, passphrase)
+    if seed_type == 'bip39':
+        return Mnemonic.mnemonic_to_seed(seed, passphrase)
+    raise InvalidSeed(f"Unsupported seed type for hybrid/scheme wallet: {seed_type!r}")
+
+
+def _component_keystore_from_root_seed(scheme: sigschemes.SignatureScheme, root_seed: bytes,
+                                       derivation: str) -> KeyStore:
+    """Create a component keystore for `scheme` from a 64-byte root seed."""
+    if scheme.name == 'secp256k1':
+        ks = BIP32_KeyStore({})
+        ks.add_xprv_from_seed(root_seed, 'standard', derivation)
+        return ks
+    master_seed = sigschemes.derive_scheme_master_seed(root_seed, scheme.name, derivation)
+    return Scheme_KeyStore.from_master_seed(scheme.name, master_seed, derivation=derivation)
+
+
+class Scheme_KeyStore(Deterministic_KeyStore):
+    """Generic deterministic keystore for any non-BIP32 signature scheme registered
+    in `electroncash.sigschemes` (e.g. `slhdsa128s`).
+
+    Because hash-based and many post-quantum schemes do not support public-key-only
+    hierarchical derivation, derived child public keys are cached in `self.pubkeys`
+    (keyed by `"{for_change}/{index}"`) so address lookups, wallet reloads, and
+    watching-only unsigned transaction creation are instantaneous.
+    """
+
+    def __init__(self, d):
+        Deterministic_KeyStore.__init__(self, d)
+        scheme_name = d.get('scheme')
+        if not scheme_name:
+            raise ValueError("Scheme_KeyStore requires 'scheme'")
+        self.scheme = sigschemes.get_scheme(scheme_name)
+        self.scheme_name = self.scheme.name
+        self.derivation = d.get('derivation')
+        self.master_seed: Optional[str] = d.get('master_seed')
+        self.seed_fingerprint: Optional[str] = d.get('seed_fingerprint')
+        self.pubkeys: Dict[str, str] = dict(d.get('pubkeys', {}))
+
+    @classmethod
+    def from_master_seed(cls, scheme_name: str, master_seed: bytes, *,
+                         derivation: Optional[str] = None) -> 'Scheme_KeyStore':
+        if not isinstance(master_seed, (bytes, bytearray)) or len(master_seed) == 0:
+            raise ValueError("master_seed must be non-empty bytes")
+        raw = bytes(master_seed)
+        return cls({
+            'type': 'scheme',
+            'scheme': sigschemes.get_scheme(scheme_name).name,
+            'derivation': derivation,
+            'master_seed': raw.hex(),
+            'seed_fingerprint': bitcoin.hash_160(raw)[:4].hex(),
+            'pubkeys': {},
+        })
+
+    @classmethod
+    def from_seed(cls, scheme_name: str, seed: str, passphrase: str = '', *,
+                  seed_type: str = '', derivation: Optional[str] = None) -> 'Scheme_KeyStore':
+        scheme = sigschemes.get_scheme(scheme_name)
+        if not seed_type:
+            seed_type = seed_type_name(seed)
+        if seed_type in ('standard', 'electrum'):
+            seed_type = 'electrum'
+            derivation = derivation or 'm/'
+        elif seed_type == 'bip39':
+            derivation = derivation or bip44_derivation_145(0)
+        else:
+            raise InvalidSeed()
+        root_seed = _seed_to_root_bytes(seed, passphrase, seed_type)
+        master_seed = sigschemes.derive_scheme_master_seed(root_seed, scheme.name, derivation)
+        ks = cls.from_master_seed(scheme.name, master_seed, derivation=derivation)
+        ks.add_seed(seed, seed_type=seed_type)
+        ks.passphrase = passphrase
+        return ks
+
+    def dump(self):
+        d = Deterministic_KeyStore.dump(self)
+        d.update({
+            'type': 'scheme',
+            'scheme': self.scheme_name,
+            'derivation': self.derivation,
+            'master_seed': self.master_seed,
+            'seed_fingerprint': self.seed_fingerprint,
+            'pubkeys': dict(self.pubkeys),
+        })
+        return d
+
+    def has_derivation(self) -> bool:
+        return bool(self.derivation)
+
+    def has_master_private_key(self) -> bool:
+        return self.master_seed is not None
+
+    def is_watching_only(self) -> bool:
+        return self.master_seed is None
+
+    def can_change_password(self) -> bool:
+        return not self.is_watching_only()
+
+    def is_master_seed_encrypted(self) -> bool:
+        if not self.has_master_private_key():
+            return False
+        try:
+            self.check_password(None)
+            return False
+        except InvalidPassword:
+            return True
+
+    def get_master_seed(self, password: Optional[str]) -> bytes:
+        if self.master_seed is None:
+            raise WatchingOnlyDerivationError(f"{self.scheme_name} keystore is watching-only")
+        try:
+            decoded = pw_decode(self.master_seed, password)
+            raw = bfh(decoded)
+        except InvalidPassword:
+            raise
+        except Exception as e:
+            raise InvalidPassword() from e
+        if not raw:
+            raise InvalidPassword()
+        if self.seed_fingerprint and bitcoin.hash_160(raw)[:4].hex() != self.seed_fingerprint:
+            raise InvalidPassword()
+        return raw
+
+    def check_password(self, password):
+        self.get_master_seed(password)
+
+    def update_password(self, old_password, new_password):
+        self.check_password(old_password)
+        if new_password == '':
+            new_password = None
+        if self.has_seed():
+            decoded = self.get_seed(old_password)
+            self.seed = pw_encode(decoded, new_password)
+        if self.passphrase:
+            decoded = self.get_passphrase(old_password)
+            self.passphrase = pw_encode(decoded, new_password)
+        if self.master_seed is not None:
+            raw_hex = pw_decode(self.master_seed, old_password)
+            self.master_seed = pw_encode(raw_hex, new_password)
+
+    def get_master_public_key(self) -> str:
+        return f"{self.scheme_name}:{self.seed_fingerprint or 'unknown'}"
+
+    def to_watching_only(self) -> 'Scheme_KeyStore':
+        return Scheme_KeyStore({
+            'type': 'scheme',
+            'scheme': self.scheme_name,
+            'derivation': self.derivation,
+            'master_seed': None,
+            'seed_fingerprint': self.seed_fingerprint,
+            'pubkeys': dict(self.pubkeys),
+        })
+
+    @staticmethod
+    def _cache_key(for_change, n) -> str:
+        return f"{int(bool(for_change))}/{int(n)}"
+
+    def has_cached_pubkey(self, for_change, n) -> bool:
+        return self._cache_key(for_change, n) in self.pubkeys
+
+    def derive_pubkey(self, for_change, n, *, password: Optional[str] = None) -> str:
+        key = self._cache_key(for_change, n)
+        cached = self.pubkeys.get(key)
+        if cached is not None:
+            return cached
+        if self.is_watching_only():
+            raise WatchingOnlyDerivationError(
+                f"Cannot derive uncached {self.scheme_name} public key {key} on a watching-only keystore"
+            )
+        try:
+            master_seed = self.get_master_seed(password)
+        except InvalidPassword as e:
+            if password is None:
+                raise SchemeDerivationNeedsPassword(
+                    f"Password required to derive new {self.scheme_name} public key {key}"
+                ) from e
+            raise
+        _, pub = self.scheme.derive_keypair_from_seed(master_seed, int(bool(for_change)), int(n))
+        pk_hex = pub.hex()
+        self.pubkeys[key] = pk_hex
+        return pk_hex
+
+    def prederive_pubkeys(self, password: Optional[str] = None, *,
+                          receiving: int = 0, change: int = 0) -> None:
+        for i in range(receiving):
+            self.derive_pubkey(0, i, password=password)
+        for i in range(change):
+            self.derive_pubkey(1, i, password=password)
+
+    def get_private_key(self, sequence, password) -> Tuple[bytes, bool]:
+        for_change, n = sequence
+        master_seed = self.get_master_seed(password)
+        priv, pub = self.scheme.derive_keypair_from_seed(master_seed, int(bool(for_change)), int(n))
+        key = self._cache_key(for_change, n)
+        if key not in self.pubkeys:
+            self.pubkeys[key] = pub.hex()
+        return priv, True
+
+    def get_xpubkey(self, c, i) -> str:
+        return self.derive_pubkey(c, i)
+
+
+class Hybrid_KeyStore(Deterministic_KeyStore):
+    """Generic composite keystore binding exactly two component keystores of
+    distinct signature schemes under CHIP-2026-06 compound (hybrid) AND semantics.
+
+    Supports both:
+      - Single-seed derivation (`Hybrid_KeyStore.from_seed`), deriving both legs
+        with domain separation from one mnemonic backup (recommended by CHIP-2026-06).
+      - Independent two-key composition (`Hybrid_KeyStore.from_keystores`),
+        combining any two compatible deterministic keystores.
+    """
+
+    def __init__(self, d):
+        Deterministic_KeyStore.__init__(self, d)
+        self.enforce_initial_policy = bool(d.get('enforce_initial_policy', True))
+        self.derivation = d.get('derivation')
+
+        ks_dicts = d.get('keystores')
+        if not isinstance(ks_dicts, list) or len(ks_dicts) != 2:
+            raise ValueError("Hybrid_KeyStore requires exactly 2 component keystores")
+
+        ks_a = load_keystore_from_dict(ks_dicts[0])
+        ks_b = load_keystore_from_dict(ks_dicts[1])
+
+        declared_schemes = d.get('schemes')
+        if declared_schemes is not None:
+            if not isinstance(declared_schemes, (list, tuple)) or len(declared_schemes) != 2:
+                raise ValueError("Hybrid_KeyStore 'schemes' must contain 2 scheme names")
+            if declared_schemes[0] != ks_a.scheme_name or declared_schemes[1] != ks_b.scheme_name:
+                raise ValueError(
+                    f"Hybrid_KeyStore declared schemes {declared_schemes} do not match "
+                    f"component keystores ({ks_a.scheme_name}, {ks_b.scheme_name})"
+                )
+
+        scheme_a, scheme_b = sigschemes.resolve_scheme_pair(
+            ks_a.scheme_name, ks_b.scheme_name,
+            enforce_initial_policy=self.enforce_initial_policy,
+        )
+        self.scheme_a = scheme_a
+        self.scheme_b = scheme_b
+        self.schemes = (scheme_a, scheme_b)
+        self.keystore_a = ks_a
+        self.keystore_b = ks_b
+        self.keystores = (ks_a, ks_b)
+        self.scheme_name = f"{scheme_a.name}+{scheme_b.name}"
+        self._pubkey_to_derivation: Dict[str, Tuple[bool, int]] = {}
+
+    @classmethod
+    def from_seed(cls, seed: str, passphrase: str = '', *,
+                  schemes: Tuple[str, str] = sigschemes.DEFAULT_HYBRID_SCHEMES,
+                  seed_type: str = '', derivation: Optional[str] = None,
+                  enforce_initial_policy: bool = True) -> 'Hybrid_KeyStore':
+        """Derive a two-key Hybrid_KeyStore from a single root mnemonic + passphrase."""
+        scheme_a, scheme_b = sigschemes.resolve_scheme_pair(
+            schemes[0], schemes[1], enforce_initial_policy=enforce_initial_policy
+        )
+        if not seed_type:
+            seed_type = seed_type_name(seed)
+        if seed_type in ('standard', 'electrum'):
+            seed_type = 'electrum'
+            derivation = derivation or 'm/'
+        elif seed_type == 'bip39':
+            derivation = derivation or bip44_derivation_145(0)
+        else:
+            raise InvalidSeed(f"Unsupported seed type for hybrid wallet: {seed_type!r}")
+
+        root_seed = _seed_to_root_bytes(seed, passphrase, seed_type)
+        ks_a = _component_keystore_from_root_seed(scheme_a, root_seed, derivation)
+        ks_b = _component_keystore_from_root_seed(scheme_b, root_seed, derivation)
+
+        d = {
+            'type': 'hybrid',
+            'schemes': [scheme_a.name, scheme_b.name],
+            'keystores': [ks_a.dump(), ks_b.dump()],
+            'derivation': derivation,
+        }
+        if not enforce_initial_policy:
+            d['enforce_initial_policy'] = False
+        hybrid = cls(d)
+        hybrid.add_seed(seed, seed_type=seed_type)
+        hybrid.passphrase = passphrase
+        return hybrid
+
+    @classmethod
+    def from_keystores(cls, ks_a: KeyStore, ks_b: KeyStore, *,
+                       enforce_initial_policy: bool = True,
+                       auto_order: bool = True) -> 'Hybrid_KeyStore':
+        """Compose any two independent deterministic component keystores into a
+        canonical Hybrid_KeyStore."""
+        if not ks_a.is_deterministic() or not ks_b.is_deterministic():
+            raise ValueError("Hybrid_KeyStore requires deterministic component keystores")
+        scheme_a, scheme_b = sigschemes.resolve_scheme_pair(
+            ks_a.scheme_name, ks_b.scheme_name,
+            enforce_initial_policy=enforce_initial_policy,
+            auto_order=auto_order,
+        )
+        if ks_a.scheme_name != scheme_a.name:
+            ks_a, ks_b = ks_b, ks_a
+        d = {
+            'type': 'hybrid',
+            'schemes': [scheme_a.name, scheme_b.name],
+            'keystores': [ks_a.dump(), ks_b.dump()],
+            'derivation': getattr(ks_a, 'derivation', None),
+        }
+        if not enforce_initial_policy:
+            d['enforce_initial_policy'] = False
+        return cls(d)
+
+    def dump(self):
+        d = Deterministic_KeyStore.dump(self)
+        d.update({
+            'type': 'hybrid',
+            'schemes': [self.scheme_a.name, self.scheme_b.name],
+            'keystores': [self.keystore_a.dump(), self.keystore_b.dump()],
+            'derivation': self.derivation,
+        })
+        if not self.enforce_initial_policy:
+            d['enforce_initial_policy'] = False
+        return d
+
+    def has_seed(self):
+        return bool(self.seed) or any(ks.has_seed() for ks in self.keystores)
+
+    def has_single_seed(self) -> bool:
+        """True iff both hybrid legs were derived from a single shared root seed."""
+        return bool(self.seed)
+
+    def get_seeds(self, password) -> List[Dict[str, Optional[str]]]:
+        """Return seed metadata for all seed(s) held by this hybrid keystore.
+
+        Single-seed hybrid wallets return 1 entry covering both schemes;
+        two-independent-seed hybrid wallets return 1 entry per seeded leg.
+        """
+        if self.seed:
+            return [{
+                'scheme': self.scheme_name,
+                'label': ' + '.join(s.display_name for s in self.schemes),
+                'seed': Deterministic_KeyStore.get_seed(self, password),
+                'passphrase': self.get_passphrase(password),
+                'derivation': self.derivation if self.has_derivation() else None,
+                'seed_type': self.seed_type,
+                'is_shared': True,
+            }]
+        entries: List[Dict[str, Optional[str]]] = []
+        for scheme, ks in zip(self.schemes, self.keystores):
+            if ks.has_seed():
+                entries.append({
+                    'scheme': scheme.name,
+                    'label': scheme.display_name,
+                    'seed': ks.get_seed(password),
+                    'passphrase': ks.get_passphrase(password) if hasattr(ks, 'get_passphrase') else '',
+                    'derivation': getattr(ks, 'derivation', None) if ks.has_derivation() else None,
+                    'seed_type': getattr(ks, 'seed_type', None),
+                    'is_shared': False,
+                })
+        return entries
+
+    def get_seed(self, password):
+        if self.seed:
+            return Deterministic_KeyStore.get_seed(self, password)
+        seeds = self.get_seeds(password)
+        if not seeds:
+            return ''
+        if len(seeds) == 1:
+            return seeds[0]['seed']
+        return '\n'.join(f"{entry['scheme']}: {entry['seed']}" for entry in seeds)
+
+    def has_derivation(self) -> bool:
+        return bool(self.derivation or self.keystore_a.has_derivation())
+
+    def is_watching_only(self) -> bool:
+        # AND semantics: signing requires both legs' private keys
+        return self.keystore_a.is_watching_only() or self.keystore_b.is_watching_only()
+
+    def may_have_password(self) -> bool:
+        return (
+            not self.is_watching_only()
+            or self.keystore_a.may_have_password()
+            or self.keystore_b.may_have_password()
+            or self.has_seed()
+        )
+
+    def can_change_password(self) -> bool:
+        return (
+            not self.is_watching_only()
+            or self.keystore_a.can_change_password()
+            or self.keystore_b.can_change_password()
+        )
+
+    def check_password(self, password):
+        for ks in self.keystores:
+            if ks.may_have_password():
+                ks.check_password(password)
+        if self.seed:
+            pw_decode(self.seed, password)
+
+    def update_password(self, old_password, new_password):
+        self.check_password(old_password)
+        if new_password == '':
+            new_password = None
+        if self.seed:
+            decoded = Deterministic_KeyStore.get_seed(self, old_password)
+            self.seed = pw_encode(decoded, new_password)
+        if self.passphrase:
+            decoded = self.get_passphrase(old_password)
+            self.passphrase = pw_encode(decoded, new_password)
+        for ks in self.keystores:
+            if ks.can_change_password():
+                ks.update_password(old_password, new_password)
+
+    def to_watching_only(self) -> 'Hybrid_KeyStore':
+        """Return a watching-only Hybrid_KeyStore containing public derivation
+        data and any cached public keys from both legs."""
+        wo_a = _component_to_watching_only(self.keystore_a)
+        wo_b = _component_to_watching_only(self.keystore_b)
+        return Hybrid_KeyStore.from_keystores(
+            wo_a, wo_b,
+            enforce_initial_policy=self.enforce_initial_policy,
+            auto_order=False,
+        )
+
+    def get_component_master_public_keys(self) -> List[Tuple[str, str]]:
+        return [
+            (self.scheme_a.name, self.keystore_a.get_master_public_key() or ''),
+            (self.scheme_b.name, self.keystore_b.get_master_public_key() or ''),
+        ]
+
+    def get_master_public_key(self) -> str:
+        mpk_a = self.keystore_a.get_master_public_key() or ''
+        mpk_b = self.keystore_b.get_master_public_key() or ''
+        return f"hybrid:{self.scheme_a.name}+{self.scheme_b.name}:{mpk_a}:{mpk_b}"
+
+    @staticmethod
+    def _derive_leg_pubkey(ks: KeyStore, for_change, n, *, password=None) -> str:
+        if isinstance(ks, Scheme_KeyStore):
+            return ks.derive_pubkey(for_change, n, password=password)
+        return ks.derive_pubkey(for_change, n)
+
+    def derive_pubkey(self, for_change, n, *, password: Optional[str] = None) -> str:
+        pk_a_hex = self._derive_leg_pubkey(self.keystore_a, for_change, n, password=password)
+        pk_b_hex = self._derive_leg_pubkey(self.keystore_b, for_change, n, password=password)
+        compound = sigschemes.make_compound_pubkey(
+            self.scheme_a, bfh(pk_a_hex),
+            self.scheme_b, bfh(pk_b_hex),
+            enforce_initial_policy=self.enforce_initial_policy,
+        )
+        compound_hex = compound.hex()
+        self._pubkey_to_derivation[compound_hex] = (bool(for_change), int(n))
+        return compound_hex
+
+    def prederive_pubkeys(self, password: Optional[str] = None, *,
+                          receiving: int = 0, change: int = 0) -> None:
+        for i in range(receiving):
+            self.derive_pubkey(0, i, password=password)
+        for i in range(change):
+            self.derive_pubkey(1, i, password=password)
+
+    def get_xpubkey(self, c, i) -> str:
+        # Compound public key is self-contained and statelessly maps to its P2PKH address.
+        return self.derive_pubkey(c, i)
+
+    def _rebuild_pubkey_index(self) -> None:
+        """Populate `_pubkey_to_derivation` from any cached child indices in
+        component Scheme_KeyStore(s)."""
+        cached_keys = set()
+        for ks in self.keystores:
+            if isinstance(ks, Scheme_KeyStore):
+                cached_keys.update(ks.pubkeys.keys())
+        for key in cached_keys:
+            try:
+                c_str, i_str = key.split('/')
+                c, idx = int(c_str), int(i_str)
+                self.derive_pubkey(c, idx)
+            except Exception:
+                continue
+
+    def set_wallet_advice(self, addr, advice):
+        self.wallet_advice[addr] = tuple(advice)
+
+    def get_pubkey_derivation(self, x_pubkey):
+        if x_pubkey[0:2] == 'fd':
+            _, addr = xpubkey_to_address(x_pubkey)
+            return self.wallet_advice.get(addr)
+        derivation = self._pubkey_to_derivation.get(x_pubkey)
+        if derivation is not None:
+            return derivation
+        self._rebuild_pubkey_index()
+        derivation = self._pubkey_to_derivation.get(x_pubkey)
+        if derivation is not None:
+            return derivation
+        try:
+            _, addr = xpubkey_to_address(x_pubkey)
+            return self.wallet_advice.get(addr)
+        except Exception:
+            return None
+
+    def get_private_key(self, sequence, password) -> HybridSigningKey:
+        priv_a, comp_a = self.keystore_a.get_private_key(sequence, password)
+        pub_a = self.scheme_a.pubkey_from_privkey(priv_a, compressed=comp_a)
+        priv_b, comp_b = self.keystore_b.get_private_key(sequence, password)
+        pub_b = self.scheme_b.pubkey_from_privkey(priv_b, compressed=comp_b)
+        compound = sigschemes.make_compound_pubkey(
+            self.scheme_a, pub_a,
+            self.scheme_b, pub_b,
+            enforce_initial_policy=self.enforce_initial_policy,
+        )
+        return HybridSigningKey(
+            self.scheme_a, priv_a, comp_a, pub_a,
+            self.scheme_b, priv_b, comp_b, pub_b,
+            compound,
+        )
+
+    def export_private_key(self, sequence, password) -> str:
+        """Export both component private keys for `sequence` as a canonical JSON string."""
+        signer = self.get_private_key(sequence, password)
+        key_a = self.scheme_a.serialize_privkey(signer.priv_a, compressed=signer.compressed_a)
+        key_b = self.scheme_b.serialize_privkey(signer.priv_b, compressed=signer.compressed_b)
+        return json.dumps({
+            'type': 'hybrid',
+            'schemes': [self.scheme_a.name, self.scheme_b.name],
+            'keys': {
+                self.scheme_a.name: key_a,
+                self.scheme_b.name: key_b,
+            },
+        }, sort_keys=True)
+
+    def sign_data(self, sequence, message, password, *, sign_schnorr: bool = True,
+                  deterministic: bool = False) -> bytes:
+        """Produce a CHIP-2026-06 OP_CHECKDATASIG compound signature over
+        SHA-256(message) with no trailing sighash-type byte."""
+        signer = self.get_private_key(sequence, password)
+        digest32 = bitcoin.sha256(to_bytes(message, 'utf8'))
+        return signer.sign_digest(digest32, sign_schnorr=sign_schnorr, deterministic=deterministic)
+
+    def sign_message(self, sequence, message, password) -> bytes:
+        """Sign a Bitcoin-style text message using both legs, wrapped in the
+        compound message envelope `0x00 || frame(compound_pubkey) || compound_sig_body`
+        verifiable by `bitcoin.verify_message(address, sig, message)`."""
+        signer = self.get_private_key(sequence, password)
+        digest32 = Hash(msg_magic(to_bytes(message, 'utf8')))
+        sig_body = signer.sign_digest(digest32, sign_schnorr=True)
+        return b'\x00' + sigschemes.frame_component(signer.compound_pubkey) + sig_body
+
+    def decrypt_message(self, sequence, message, password):
+        for ks in self.keystores:
+            if ks.scheme_name == 'secp256k1':
+                return ks.decrypt_message(sequence, message, password)
+        raise NotImplementedError("decrypt_message requires a secp256k1 component keystore")
+
+
+def deserialize_hybrid_privkey(text: str, *, enforce_initial_policy: bool = True) -> HybridSigningKey:
+    """Parse a JSON hybrid private key exported by `Hybrid_KeyStore.export_private_key`
+    into a `HybridSigningKey` ready for `Transaction.sign`."""
+    data = json.loads(text)
+    if not isinstance(data, dict) or data.get('type') != 'hybrid':
+        raise ValueError("Not a hybrid private key JSON object")
+    schemes = data.get('schemes')
+    keys = data.get('keys')
+    if not isinstance(schemes, list) or len(schemes) != 2 or not isinstance(keys, dict):
+        raise ValueError("Malformed hybrid private key fields")
+    scheme_a, scheme_b = sigschemes.resolve_scheme_pair(
+        schemes[0], schemes[1], enforce_initial_policy=enforce_initial_policy
+    )
+    priv_a, comp_a = scheme_a.deserialize_privkey(keys[scheme_a.name])
+    pub_a = scheme_a.pubkey_from_privkey(priv_a, compressed=comp_a)
+    priv_b, comp_b = scheme_b.deserialize_privkey(keys[scheme_b.name])
+    pub_b = scheme_b.pubkey_from_privkey(priv_b, compressed=comp_b)
+    compound = sigschemes.make_compound_pubkey(
+        scheme_a, pub_a, scheme_b, pub_b, enforce_initial_policy=enforce_initial_policy
+    )
+    return HybridSigningKey(scheme_a, priv_a, comp_a, pub_a, scheme_b, priv_b, comp_b, pub_b, compound)
+
+
 # extended pubkeys
 
 def is_xpubkey(x_pubkey):
@@ -707,16 +1365,21 @@ def xpubkey_to_address(x_pubkey):
     if x_pubkey[0:2] == 'fd':
         address = bitcoin.script_to_address(x_pubkey[2:])
         return x_pubkey, address
-    if x_pubkey[0:2] in ['02', '03', '04']:
-        pubkey = x_pubkey
-    elif x_pubkey[0:2] == 'ff':
+    if x_pubkey[0:2] == 'ff':
         xpub, s = BIP32_KeyStore.parse_xpubkey(x_pubkey)
         pubkey = BIP32_KeyStore.get_pubkey_from_xpub(xpub, s)
     elif x_pubkey[0:2] == 'fe':
         mpk, s = Old_KeyStore.parse_xpubkey(x_pubkey)
         pubkey = Old_KeyStore.get_pubkey_from_mpk(mpk, s[0], s[1])
     else:
-        raise BadXPubKey("Cannot parse pubkey")
+        try:
+            raw = bfh(x_pubkey)
+        except Exception as e:
+            raise BadXPubKey("Cannot parse pubkey") from e
+        if sigschemes.is_valid_pubkey(raw):
+            pubkey = x_pubkey
+        else:
+            raise BadXPubKey("Cannot parse pubkey")
     if pubkey:
         address = Address.from_pubkey(pubkey)
     else:
@@ -740,8 +1403,7 @@ def hardware_keystore(d):
         return constructor(d)
     raise BaseException('unknown hardware type', hw_type)
 
-def load_keystore(storage, name):
-    d = storage.get(name, {})
+def load_keystore_from_dict(d):
     t = d.get('type')
     if not t:
         raise BaseException('wallet format requires update')
@@ -753,9 +1415,18 @@ def load_keystore(storage, name):
         k = BIP32_KeyStore(d)
     elif t == 'hardware':
         k = hardware_keystore(d)
+    elif t == 'scheme':
+        k = Scheme_KeyStore(d)
+    elif t == 'hybrid':
+        k = Hybrid_KeyStore(d)
     else:
         raise BaseException('unknown wallet type', t)
     return k
+
+
+def load_keystore(storage, name):
+    d = storage.get(name, {})
+    return load_keystore_from_dict(d)
 
 
 def is_old_mpk(mpk):
@@ -844,6 +1515,31 @@ def from_seed(seed, passphrase, is_p2sh=None, *, seed_type='', derivation=None) 
     else:
         raise InvalidSeed()
     return keystore
+
+def scheme_from_seed(scheme_name: str, seed: str, passphrase: str = '', *,
+                     seed_type: str = '', derivation: Optional[str] = None) -> Scheme_KeyStore:
+    return Scheme_KeyStore.from_seed(
+        scheme_name, seed, passphrase, seed_type=seed_type, derivation=derivation
+    )
+
+
+def hybrid_from_seed(seed: str, passphrase: str = '', *,
+                     schemes: Tuple[str, str] = sigschemes.DEFAULT_HYBRID_SCHEMES,
+                     seed_type: str = '', derivation: Optional[str] = None,
+                     enforce_initial_policy: bool = True) -> Hybrid_KeyStore:
+    return Hybrid_KeyStore.from_seed(
+        seed, passphrase, schemes=schemes, seed_type=seed_type,
+        derivation=derivation, enforce_initial_policy=enforce_initial_policy,
+    )
+
+
+def hybrid_from_keystores(ks_a: KeyStore, ks_b: KeyStore, *,
+                          enforce_initial_policy: bool = True,
+                          auto_order: bool = True) -> Hybrid_KeyStore:
+    return Hybrid_KeyStore.from_keystores(
+        ks_a, ks_b, enforce_initial_policy=enforce_initial_policy, auto_order=auto_order
+    )
+
 
 class InvalidSeed(Exception):
     pass
